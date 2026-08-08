@@ -62,6 +62,7 @@ public static class SessionScanner
                     continue;
                 }
 
+                var organizationScopes = new List<AccountScope>();
                 foreach (var organizationDirectory in Directory.EnumerateDirectories(accountDirectory))
                 {
                     var organizationId = Path.GetFileName(organizationDirectory);
@@ -70,8 +71,10 @@ public static class SessionScanner
                         continue;
                     }
 
-                    scopes.Add(new AccountScope(accountId, organizationId, organizationDirectory));
+                    organizationScopes.Add(new AccountScope(accountId, organizationId, organizationDirectory));
                 }
+
+                scopes.AddRange(SelectScopesForAccount(organizationScopes));
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -83,6 +86,32 @@ public static class SessionScanner
             .OrderBy(scope => scope.AccountId, StringComparer.OrdinalIgnoreCase)
             .ThenBy(scope => scope.OrganizationId, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    private static IReadOnlyList<AccountScope> SelectScopesForAccount(IReadOnlyList<AccountScope> candidates)
+    {
+        if (candidates.Count <= 1)
+        {
+            return candidates;
+        }
+
+        var withSessions = candidates
+            .Where(scope => HasLocalSessionFiles(scope.DirectoryPath))
+            .ToList();
+
+        return withSessions.Count > 0 ? withSessions : candidates;
+    }
+
+    private static bool HasLocalSessionFiles(string directory)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(directory, "local_*.json", SearchOption.TopDirectoryOnly).Any();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static IReadOnlySet<string> DiscoverTranscriptIds(

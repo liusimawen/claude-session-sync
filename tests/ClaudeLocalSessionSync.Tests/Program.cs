@@ -10,6 +10,7 @@ var tests = new (string Name, Action Run)[]
     ("同步结果可以从备份恢复", RestoresCreatedFiles),
     ("可识别直接目录和 Claude 数据目录", NormalizesExplicitDesktopRoot),
     ("一个账号存在多个组织时拒绝混用", RefusesMultipleOrganizationsPerAccount),
+    ("空组织目录不阻挡同步", IgnoresEmptyOrganizationSibling),
     ("恢复清单不能操作任务目录之外的文件", RestoreCannotEscapeSessionRoot)
 };
 
@@ -124,16 +125,47 @@ static void NormalizesExplicitDesktopRoot()
 static void RefusesMultipleOrganizationsPerAccount()
 {
     using var fixture = new Fixture();
+    var cliSessionId = Guid.NewGuid().ToString();
+    fixture.AddTranscript(cliSessionId);
+    fixture.AddSession(fixture.ScopeA, Guid.NewGuid().ToString(), cliSessionId, 10);
+
     var organization = Guid.NewGuid().ToString();
     var extraPath = Path.Combine(
         fixture.Paths.DesktopSessionRoot,
         fixture.ScopeA.AccountId,
         organization);
     Directory.CreateDirectory(extraPath);
+    var extraScope = new AccountScope(fixture.ScopeA.AccountId, organization, extraPath);
+    fixture.AddSession(extraScope, Guid.NewGuid().ToString(), cliSessionId, 20);
 
     var plan = fixture.BuildPlan();
     Equal(0, plan.Actions.Count);
     Equal(1, plan.Conflicts.Count);
+}
+
+static void IgnoresEmptyOrganizationSibling()
+{
+    using var fixture = new Fixture();
+    var cliSessionId = Guid.NewGuid().ToString();
+    fixture.AddTranscript(cliSessionId);
+    fixture.AddSession(fixture.ScopeA, Guid.NewGuid().ToString(), cliSessionId, 10);
+
+    var emptyOrganization = Guid.NewGuid().ToString();
+    var emptyPath = Path.Combine(
+        fixture.Paths.DesktopSessionRoot,
+        fixture.ScopeA.AccountId,
+        emptyOrganization);
+    Directory.CreateDirectory(emptyPath);
+    File.WriteAllText(Path.Combine(emptyPath, "scheduled-tasks.json"), "{}");
+
+    var plan = fixture.BuildPlan();
+    Equal(0, plan.Conflicts.Count, "空组织目录不应触发冲突");
+    Equal(1, plan.Actions.Count, "应同步到其它账号");
+    True(plan.Actions.All(action => action.DestinationScope.DirectoryPath != emptyPath), "不应同步到空组织目录");
+    False(plan.Scan.Scopes.Any(scope => string.Equals(
+        scope.DirectoryPath,
+        emptyPath,
+        StringComparison.OrdinalIgnoreCase)), "空组织目录不应作为范围");
 }
 
 static void RestoreCannotEscapeSessionRoot()
@@ -169,6 +201,14 @@ static void RestoreCannotEscapeSessionRoot()
 static void True(bool value, string message = "条件应为 true")
 {
     if (!value)
+    {
+        throw new InvalidOperationException(message);
+    }
+}
+
+static void False(bool value, string message = "条件应为 false")
+{
+    if (value)
     {
         throw new InvalidOperationException(message);
     }
