@@ -6,6 +6,7 @@ var tests = new (string Name, Action Run)[]
     ("只同步存在本地正文的任务", SyncsOnlyTranscriptBackedSessions),
     ("同步后所有账号可见并可验证", AppliesAndVerifies),
     ("已有任务入口不会被覆盖", DoesNotOverwriteExistingSession),
+    ("同名异正文会使用备用入口", UsesFallbackForCollidingLocalSessionId),
     ("损坏索引会被安全跳过", CorruptMetadataIsSkipped),
     ("同步结果可以从备份恢复", RestoresCreatedFiles),
     ("可识别直接目录和 Claude 数据目录", NormalizesExplicitDesktopRoot),
@@ -84,6 +85,44 @@ static void DoesNotOverwriteExistingSession()
     Equal(0, plan.Actions.Count);
     Equal(originalA, File.ReadAllText(first));
     Equal(originalB, File.ReadAllText(second));
+}
+
+static void UsesFallbackForCollidingLocalSessionId()
+{
+    using var fixture = new Fixture();
+    var localSessionId = Guid.NewGuid().ToString();
+    var firstCliSessionId = Guid.NewGuid().ToString();
+    var secondCliSessionId = Guid.NewGuid().ToString();
+    fixture.AddTranscript(firstCliSessionId);
+    fixture.AddTranscript(secondCliSessionId);
+    var first = fixture.AddSession(fixture.ScopeA, localSessionId, firstCliSessionId, 10, "旧正文");
+    var second = fixture.AddSession(fixture.ScopeB, localSessionId, secondCliSessionId, 20, "新正文");
+    var originalFirst = File.ReadAllText(first);
+    var originalSecond = File.ReadAllText(second);
+
+    var plan = fixture.BuildPlan();
+    Equal(0, plan.Conflicts.Count, "可使用备用入口的同名任务不应阻断同步");
+    Equal(2, plan.Actions.Count, "两个账号应各补充另一条正文入口");
+    True(plan.Actions.All(action => action.SessionIdOverride is not null));
+
+    var result = BackupManager.Apply(plan);
+    Equal(2, result.FilesCreated);
+    Equal(originalFirst, File.ReadAllText(first), "账号 A 的原入口不应被覆盖");
+    Equal(originalSecond, File.ReadAllText(second), "账号 B 的原入口不应被覆盖");
+
+    AssertFallback(fixture.ScopeA, secondCliSessionId);
+    AssertFallback(fixture.ScopeB, firstCliSessionId);
+    True(fixture.BuildPlan().IsComplete, "备用入口写入后应通过验证");
+}
+
+static void AssertFallback(AccountScope scope, string cliSessionId)
+{
+    var expectedSessionId = $"local_{Guid.Parse(cliSessionId):D}";
+    var path = Path.Combine(scope.DirectoryPath, $"{expectedSessionId}.json");
+    True(File.Exists(path), $"备用入口不存在：{path}");
+    using var document = JsonDocument.Parse(File.ReadAllText(path));
+    Equal(expectedSessionId, document.RootElement.GetProperty("sessionId").GetString());
+    Equal(cliSessionId, document.RootElement.GetProperty("cliSessionId").GetString());
 }
 
 static void CorruptMetadataIsSkipped()
@@ -260,7 +299,7 @@ sealed class Fixture : IDisposable
         var path = Path.Combine(scope.DirectoryPath, $"local_{sessionId}.json");
         var payload = new
         {
-            sessionId,
+            sessionId = $"local_{sessionId}",
             cliSessionId,
             title,
             lastActivityAt = DateTimeOffset.FromUnixTimeSeconds(activity).ToString("O"),
@@ -289,4 +328,3 @@ sealed class Fixture : IDisposable
         return new AccountScope(account, organization, directory);
     }
 }
-

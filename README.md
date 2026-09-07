@@ -60,6 +60,13 @@ claude-session-sync restore --backup <同步时显示的备份目录> --apply
 %USERPROFILE%\.claude\projects
 ```
 
+将 `artifacts\\win-x64\\claude-session-sync.exe` 复制到 Windows 后，可在 PowerShell 中直接运行：
+
+```powershell
+.\claude-session-sync.exe plan
+.\claude-session-sync.exe sync --apply
+```
+
 ## macOS
 
 工具会自动检查普通安装目录以及受容器保护的安装目录。Claude Code 本地任务正文默认位于：
@@ -101,8 +108,8 @@ dotnet publish src/ClaudeLocalSessionSync -c Release -r osx-x64 --self-contained
 
 - 只有能在 `~/.claude/projects` 找到对应正文的任务才会同步。
 - 已存在的任务入口不会被覆盖；工具只补充缺失入口。
-- 遇到重复任务、同名文件或无法识别的数据时停止写入。
+- 同一本地任务产生多个正文时，会用 `local_<cliSessionId>.json` 创建确定性的备用入口，不覆盖原入口。
+- 遇到重复任务、备用入口仍被占用或无法识别的数据时停止写入。
 - 写入前备份，写入失败时自动恢复。
 - Claude 仍在运行时拒绝同步，避免与 Desktop 同时写文件。
 - 不同步 `local-agent-mode-sessions`、浏览器数据库、Cookie 或任何凭据。
-

@@ -45,7 +45,8 @@ public sealed record SyncAction(
     string CliSessionId,
     string SourcePath,
     string DestinationPath,
-    AccountScope DestinationScope);
+    AccountScope DestinationScope,
+    string? SessionIdOverride = null);
 
 public sealed record SyncPlan(
     ScanResult Scan,
@@ -67,4 +68,3 @@ public sealed record BackupManifest(
     IReadOnlyList<BackupEntry> Entries);
 
 public sealed record ApplyResult(string BackupDirectory, int FilesCreated);
-

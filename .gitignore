@@ -3,6 +3,6 @@ obj/
 artifacts/
 .idea/
 .vscode/
+.DS_Store
 *.user
 *.suo
-

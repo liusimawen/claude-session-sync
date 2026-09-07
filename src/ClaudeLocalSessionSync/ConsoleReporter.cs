@@ -36,6 +36,12 @@ public static class ConsoleReporter
             Console.WriteLine($"  - 账号 {group.Key.DisplayName}: 新增 {group.Count()} 个");
         }
 
+        var fallbackCount = plan.Actions.Count(action => action.SessionIdOverride is not null);
+        if (fallbackCount > 0)
+        {
+            Console.WriteLine($"  - 其中 {fallbackCount} 个同名任务将使用备用本地入口（不会覆盖现有任务）");
+        }
+
         if (plan.Conflicts.Count > 0)
         {
             Console.WriteLine("冲突：");
@@ -75,4 +81,3 @@ public static class ConsoleReporter
         }
     }
 }
-

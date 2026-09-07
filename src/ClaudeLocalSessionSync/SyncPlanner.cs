@@ -58,11 +58,17 @@ public static class SyncPlanner
                 }
 
                 var destination = Path.Combine(scope.DirectoryPath, canonical.FileName);
+                string? sessionIdOverride = null;
                 if (File.Exists(destination))
                 {
-                    conflicts.Add(
-                        $"目标文件已被另一任务占用，未覆盖：{destination}");
-                    continue;
+                    sessionIdOverride = CreateFallbackSessionId(canonical.CliSessionId);
+                    destination = Path.Combine(scope.DirectoryPath, $"{sessionIdOverride}.json");
+                    if (File.Exists(destination))
+                    {
+                        conflicts.Add(
+                            $"目标文件及备用入口均被另一任务占用，未覆盖：{destination}");
+                        continue;
+                    }
                 }
 
                 actions.Add(new SyncAction(
@@ -70,13 +76,23 @@ public static class SyncPlanner
                     canonical.CliSessionId,
                     canonical.MetadataPath,
                     destination,
-                    scope));
+                    scope,
+                    sessionIdOverride));
             }
         }
 
         return new SyncPlan(scan, actions, conflicts);
     }
 
+    private static string CreateFallbackSessionId(string cliSessionId)
+    {
+        if (!Guid.TryParse(cliSessionId, out var parsed))
+        {
+            throw new InvalidDataException($"Claude Code 任务 ID 不是有效 UUID：{cliSessionId}");
+        }
+
+        return $"local_{parsed:D}";
+    }
+
     private static string Short(string value) => value.Length <= 8 ? value : value[..8];
 }
-

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace ClaudeLocalSessionSync;
 
@@ -51,7 +52,7 @@ public static class BackupManager
         {
             foreach (var action in plan.Actions)
             {
-                AtomicCopy(action.SourcePath, action.DestinationPath);
+                AtomicCopy(action.SourcePath, action.DestinationPath, action.SessionIdOverride);
             }
         }
         catch
@@ -138,7 +139,10 @@ public static class BackupManager
         throw new IOException("无法创建唯一的备份目录。");
     }
 
-    private static void AtomicCopy(string source, string destination)
+    private static void AtomicCopy(
+        string source,
+        string destination,
+        string? sessionIdOverride = null)
     {
         var destinationDirectory = Path.GetDirectoryName(destination)
             ?? throw new InvalidOperationException($"目标路径无效：{destination}");
@@ -149,7 +153,18 @@ public static class BackupManager
             $".{Path.GetFileName(destination)}.{Guid.NewGuid():N}.tmp");
         try
         {
-            File.Copy(source, temporary, true);
+            if (sessionIdOverride is null)
+            {
+                File.Copy(source, temporary, true);
+            }
+            else
+            {
+                var metadata = JsonNode.Parse(File.ReadAllText(source)) as JsonObject
+                    ?? throw new InvalidDataException($"任务索引不是 JSON 对象：{source}");
+                metadata["sessionId"] = sessionIdOverride;
+                File.WriteAllText(temporary, metadata.ToJsonString());
+            }
+
             File.Move(temporary, destination, true);
         }
         finally
@@ -173,4 +188,3 @@ public static class BackupManager
         }
     }
 }
-
