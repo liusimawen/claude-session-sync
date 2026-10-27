@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Globalization;
+using System.Security.Cryptography;
 
 namespace ClaudeLocalSessionSync;
 
@@ -18,6 +20,29 @@ public static class BackupManager
         if (plan.Actions.Count == 0)
         {
             return new ApplyResult(string.Empty, 0);
+        }
+
+        // Check the whole plan before any write: a preview must not remove or
+        // replace files that changed after scanning.
+        foreach (var marker in plan.Scan.DeletionMarkers)
+        {
+            CheckSnapshot(marker.FilePath, marker.ContentHash);
+        }
+
+        var sourceContents = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (var action in plan.Actions)
+        {
+            EnsureContainedPath(plan.Scan.Paths.DesktopSessionRoot, action.DestinationPath, "同步目标超出任务索引目录");
+            CheckSnapshot(action.DestinationPath, action.ExpectedDestinationHash);
+            if (action.Kind is SyncActionKind.Create or SyncActionKind.Update)
+            {
+                sourceContents[action.SourcePath] = CheckSnapshot(action.SourcePath, action.ExpectedSourceHash)
+                    ?? throw new InvalidDataException($"源入口已不存在：{action.SourcePath}");
+            }
+            else if (action.Kind == SyncActionKind.WriteDeletionMarker && action.DeletedAt is null)
+            {
+                throw new InvalidDataException("删除标记缺少删除时间。");
+            }
         }
 
         var backupDirectory = CreateUniqueBackupDirectory(plan.Scan.Paths.BackupRoot);
@@ -43,7 +68,9 @@ public static class BackupManager
             1,
             DateTimeOffset.UtcNow,
             plan.Scan.Paths.DesktopSessionRoot,
-            entries);
+            entries,
+            Program.Version,
+            Environment.ProcessPath);
         File.WriteAllText(
             Path.Combine(backupDirectory, ManifestFileName),
             JsonSerializer.Serialize(manifest, JsonOptions));
@@ -52,7 +79,22 @@ public static class BackupManager
         {
             foreach (var action in plan.Actions)
             {
-                AtomicCopy(action.SourcePath, action.DestinationPath, action.SessionIdOverride);
+                switch (action.Kind)
+                {
+                    case SyncActionKind.Create:
+                    case SyncActionKind.Update:
+                        WriteMetadata(action, sourceContents[action.SourcePath]);
+                        break;
+                    case SyncActionKind.Delete:
+                        File.Delete(action.DestinationPath);
+                        break;
+                    case SyncActionKind.WriteDeletionMarker:
+                        AtomicWrite(action.DestinationPath,
+                            action.DeletedAt!.Value.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
+                        break;
+                    default:
+                        throw new InvalidDataException($"未知同步操作：{action.Kind}");
+                }
             }
         }
         catch
@@ -61,7 +103,11 @@ public static class BackupManager
             throw;
         }
 
-        return new ApplyResult(backupDirectory, plan.Actions.Count);
+        return new ApplyResult(backupDirectory,
+            plan.Actions.Count(action => action.Kind == SyncActionKind.Create),
+            plan.Actions.Count(action => action.Kind == SyncActionKind.Delete),
+            plan.Actions.Count(action => action.Kind == SyncActionKind.WriteDeletionMarker),
+            plan.Actions.Count(action => action.Kind == SyncActionKind.Update));
     }
 
     public static BackupManifest ReadManifest(string backupDirectory)
@@ -93,7 +139,8 @@ public static class BackupManager
     {
         var sessionRoot = Path.GetFullPath(manifest.DesktopSessionRoot);
         var fullBackupDirectory = Path.GetFullPath(backupDirectory);
-        foreach (var entry in manifest.Entries.Reverse())
+        // Validate every entry before restoring any file.
+        foreach (var entry in manifest.Entries)
         {
             EnsureContainedPath(sessionRoot, entry.DestinationPath, "备份目标超出 Claude 任务索引目录");
             if (entry.ExistedBefore)
@@ -103,13 +150,20 @@ public static class BackupManager
                     throw new InvalidDataException($"备份项缺少文件：{entry.DestinationPath}");
                 }
 
-                var source = Path.Combine(backupDirectory, entry.BackupRelativePath);
+                var source = Path.Combine(fullBackupDirectory, entry.BackupRelativePath);
                 EnsureContainedPath(fullBackupDirectory, source, "备份文件路径无效");
                 if (!File.Exists(source))
                 {
                     throw new FileNotFoundException("备份文件不存在。", source);
                 }
+            }
+        }
 
+        foreach (var entry in manifest.Entries.Reverse())
+        {
+            if (entry.ExistedBefore)
+            {
+                var source = Path.Combine(fullBackupDirectory, entry.BackupRelativePath!);
                 AtomicCopy(source, entry.DestinationPath);
             }
             else if (File.Exists(entry.DestinationPath))
@@ -117,6 +171,59 @@ public static class BackupManager
                 File.Delete(entry.DestinationPath);
             }
         }
+    }
+
+    private static byte[]? CheckSnapshot(string path, string? expectedHash)
+    {
+        var content = File.Exists(path) ? File.ReadAllBytes(path) : null;
+        if (Directory.Exists(path) ||
+            (expectedHash is null ? content is not null :
+                content is null || Convert.ToHexString(SHA256.HashData(content)) != expectedHash))
+        {
+            throw new InvalidDataException($"文件状态在扫描后发生变化，请重新生成同步计划：{path}");
+        }
+
+        return content;
+    }
+
+    private static void AtomicWrite(string destination, string content)
+    {
+        var temporary = Path.Combine(Path.GetDirectoryName(destination)!, $".{Path.GetFileName(destination)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(temporary, content);
+            File.Move(temporary, destination, true);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
+    }
+
+    private static void WriteMetadata(SyncAction action, byte[] sourceBytes)
+    {
+        var source = JsonNode.Parse(sourceBytes) as JsonObject
+            ?? throw new InvalidDataException($"任务索引不是 JSON 对象：{action.SourcePath}");
+        var metadata = source;
+        if (action.Kind == SyncActionKind.Update)
+        {
+            metadata = JsonNode.Parse(File.ReadAllBytes(action.DestinationPath)) as JsonObject
+                ?? throw new InvalidDataException($"任务索引不是 JSON 对象：{action.DestinationPath}");
+            SessionProgress.Copy(source, metadata);
+        }
+
+        if (action.SessionIdOverride is not null)
+        {
+            metadata["sessionId"] = action.SessionIdOverride;
+        }
+
+        if (action.TitleOverride is not null)
+        {
+            metadata["title"] = action.TitleOverride;
+            metadata["titleSource"] = "user";
+        }
+
+        AtomicWrite(action.DestinationPath, metadata.ToJsonString());
     }
 
     private static string CreateUniqueBackupDirectory(string root)

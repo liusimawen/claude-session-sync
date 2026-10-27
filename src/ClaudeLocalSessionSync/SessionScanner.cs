@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace ClaudeLocalSessionSync;
@@ -8,9 +9,12 @@ public static class SessionScanner
     public static ScanResult Scan(AppPaths paths)
     {
         var warnings = new List<ScanWarning>();
-        var scopes = DiscoverScopes(paths.DesktopSessionRoot, warnings);
+        var errors = new List<string>();
+        var scopes = DiscoverScopes(paths.DesktopSessionRoot, warnings, errors);
         var transcriptIds = DiscoverTranscriptIds(paths.TranscriptRoot, warnings);
         var sessions = new List<LocalSession>();
+        var indexedSessions = new List<LocalSession>();
+        var deletions = new List<DeletionMarker>();
         var skipped = 0;
 
         foreach (var scope in scopes)
@@ -18,11 +22,33 @@ public static class SessionScanner
             IEnumerable<string> files;
             try
             {
-                files = Directory.EnumerateFiles(scope.DirectoryPath, "local_*.json", SearchOption.TopDirectoryOnly);
+                files = Directory.GetFiles(scope.DirectoryPath, "local_*.json");
+                foreach (var markerPath in Directory.GetFiles(scope.DirectoryPath, "deleted_*"))
+                {
+                    try
+                    {
+                        var id = Path.GetFileName(markerPath)["deleted_".Length..];
+                        var content = File.ReadAllBytes(markerPath);
+                        if (!Guid.TryParseExact(id, "D", out _) ||
+                            !long.TryParse(System.Text.Encoding.UTF8.GetString(content).Trim(), NumberStyles.None,
+                                CultureInfo.InvariantCulture, out var timestamp))
+                        {
+                            throw new InvalidDataException("删除标记必须包含 UUID 文件名和 Unix 毫秒时间戳。");
+                        }
+
+                        deletions.Add(new DeletionMarker(scope, markerPath, id,
+                            DateTimeOffset.FromUnixTimeMilliseconds(timestamp), Convert.ToHexString(SHA256.HashData(content))));
+                    }
+                    catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+                    {
+                        errors.Add($"无法识别或读取删除标记，已拒绝同步：{markerPath}（{exception.Message}）");
+                    }
+                }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 warnings.Add(new ScanWarning(scope.DirectoryPath, $"无法读取账号任务目录：{exception.Message}"));
+                errors.Add($"账号目录读取不完整，无法安全判断删除状态：{scope.DirectoryPath}");
                 continue;
             }
 
@@ -34,6 +60,7 @@ public static class SessionScanner
                     continue;
                 }
 
+                indexedSessions.Add(session!);
                 if (!transcriptIds.Contains(session!.CliSessionId))
                 {
                     skipped++;
@@ -44,12 +71,18 @@ public static class SessionScanner
             }
         }
 
-        return new ScanResult(paths, scopes, sessions, transcriptIds, warnings, skipped);
+        return new ScanResult(paths, scopes, sessions, transcriptIds, warnings, skipped)
+        {
+            IndexedSessions = indexedSessions,
+            DeletionMarkers = deletions,
+            Errors = errors
+        };
     }
 
     private static IReadOnlyList<AccountScope> DiscoverScopes(
         string root,
-        ICollection<ScanWarning> warnings)
+        ICollection<ScanWarning> warnings,
+        ICollection<string> errors)
     {
         var scopes = new List<AccountScope>();
         try
@@ -80,6 +113,7 @@ public static class SessionScanner
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             warnings.Add(new ScanWarning(root, $"无法扫描账号目录：{exception.Message}"));
+            errors.Add($"账号目录扫描不完整，已拒绝同步：{root}");
         }
 
         return scopes
@@ -106,11 +140,13 @@ public static class SessionScanner
     {
         try
         {
-            return Directory.EnumerateFiles(directory, "local_*.json", SearchOption.TopDirectoryOnly).Any();
+            return Directory.EnumerateFiles(directory, "local_*.json").Any() ||
+                Directory.EnumerateFiles(directory, "deleted_*").Any();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return false;
+            // Include an unreadable scope so Scan reports a blocking error instead of ignoring deletions.
+            return true;
         }
     }
 
@@ -145,8 +181,14 @@ public static class SessionScanner
 
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(file));
+            var content = File.ReadAllBytes(file);
+            using var document = JsonDocument.Parse(content);
             var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                warning = "任务索引不是 JSON 对象，已跳过。";
+                return false;
+            }
             var sessionId = ReadString(root, "sessionId");
             var cliSessionId = ReadString(root, "cliSessionId");
             if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(cliSessionId))
@@ -156,7 +198,8 @@ public static class SessionScanner
             }
 
             var modifiedAt = File.GetLastWriteTimeUtc(file);
-            var activity = ReadTimestamp(root, "lastActivityAt") ?? modifiedAt;
+            var recordedActivity = ReadTimestamp(root, "lastActivityAt");
+            var activity = recordedActivity ?? modifiedAt;
             session = new LocalSession(
                 scope,
                 file,
@@ -164,7 +207,19 @@ public static class SessionScanner
                 sessionId,
                 cliSessionId,
                 activity,
-                modifiedAt);
+                modifiedAt,
+                recordedActivity,
+                ReadString(root, "title"),
+                Convert.ToHexString(SHA256.HashData(content)))
+            {
+                ProgressJson = SessionProgress.Extract(root),
+                Workspace = ReadString(root, "cwd"),
+                LastAssistantUuid = ReadString(root, "lastAssistantUuid"),
+                PriorCliSessionIds = root.TryGetProperty("priorCliSessionIds", out var prior) && prior.ValueKind == JsonValueKind.Array
+                    ? prior.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String)
+                        .Select(value => value.GetString()!).ToArray()
+                    : []
+            };
             return true;
         }
         catch (JsonException exception)
