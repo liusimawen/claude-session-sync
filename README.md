@@ -88,7 +88,7 @@ claude-session-sync restore --backup <同步时显示的备份目录> --apply
 
 ## Windows
 
-工具会自动查找普通安装和 Microsoft Store/MSIX 安装的 Claude Desktop 数据目录。Claude Code 本地任务正文默认位于：
+工具会自动查找普通安装和 Microsoft Store/MSIX 安装的 Claude Desktop 数据目录，包括新版 Claude 迁移后的 `%LOCALAPPDATA%\Claude-Data\<安装标识>`（1.1.1 起）。旧目录里留有 `.user-data-left.*` 迁移标记时会被跳过。Claude Code 本地任务正文默认位于：
 
 ```text
 %USERPROFILE%\.claude\projects

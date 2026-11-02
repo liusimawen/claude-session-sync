@@ -94,9 +94,29 @@ public static class PathDiscovery
         var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 
+        if (!string.IsNullOrWhiteSpace(local))
+        {
+            // Newer Claude Desktop builds keep data in %LOCALAPPDATA%\Claude-Data\<install id>.
+            var dataRoot = Path.Combine(local, "Claude-Data");
+            if (Directory.Exists(dataRoot))
+            {
+                try
+                {
+                    foreach (var install in Directory.EnumerateDirectories(dataRoot, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        candidates.Add(Path.Combine(install, SessionDirectoryName));
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // The explicit --desktop-root option remains available.
+                }
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(roaming))
         {
-            candidates.Add(Path.Combine(roaming, "Claude", SessionDirectoryName));
+            AddLegacyWindowsCandidate(candidates, Path.Combine(roaming, "Claude"));
         }
 
         if (string.IsNullOrWhiteSpace(local))
@@ -104,7 +124,7 @@ public static class PathDiscovery
             return;
         }
 
-        candidates.Add(Path.Combine(local, "Claude", SessionDirectoryName));
+        AddLegacyWindowsCandidate(candidates, Path.Combine(local, "Claude"));
         var packages = Path.Combine(local, "Packages");
         if (!Directory.Exists(packages))
         {
@@ -115,18 +135,32 @@ public static class PathDiscovery
         {
             foreach (var package in Directory.EnumerateDirectories(packages, "Claude_*", SearchOption.TopDirectoryOnly))
             {
-                candidates.Add(Path.Combine(
-                    package,
-                    "LocalCache",
-                    "Roaming",
-                    "Claude",
-                    SessionDirectoryName));
+                AddLegacyWindowsCandidate(candidates, Path.Combine(package, "LocalCache", "Roaming", "Claude"));
             }
         }
         catch (UnauthorizedAccessException)
         {
             // The explicit --desktop-root option remains available.
         }
+    }
+
+    private static void AddLegacyWindowsCandidate(List<string> candidates, string claudeDirectory)
+    {
+        // Claude leaves a .user-data-left.* marker when it migrates data to Claude-Data;
+        // whatever remains in the old directory is stale and must not win discovery.
+        try
+        {
+            if (Directory.Exists(claudeDirectory)
+                && Directory.EnumerateFiles(claudeDirectory, ".user-data-left.*", SearchOption.TopDirectoryOnly).Any())
+            {
+                return;
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+
+        candidates.Add(Path.Combine(claudeDirectory, SessionDirectoryName));
     }
 
     private static void AddMacCandidates(List<string> candidates, string home)
